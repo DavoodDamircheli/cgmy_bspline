@@ -57,7 +57,8 @@ def manufactured_source_discrete(x_nodes, tau, params, N, p, h, x_min,
     return (A_h - params.r * M_h) @ c_exact
 
 
-def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=False, nu=1.5, grid=None):
+def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=False, nu=1.5,
+             grid=None, record_history=False):
     """
     Crank-Nicolson B-spline Galerkin solver for the CGMY FPDE.
 
@@ -66,30 +67,45 @@ def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=Fals
 
     Parameters
     ----------
-    params       : CGMYParams
-    N            : number of spatial intervals
-    p            : B-spline order (use 3 throughout)
-    N_tau        : number of time steps
-    bandwidth    : truncation half-bandwidth for mode='banded'; also used as the
-                   banded-preconditioner bandwidth for mode='toeplitz_precond'
-    mode         : 'banded'           -- sparse LU direct solve (Version 1)
-                   'toeplitz'         -- matrix-free GMRES with full Toeplitz matvec
-                   'toeplitz_precond' -- same but with banded LU preconditioner
-    manufactured : if True, add manufactured-solution source term
-    nu           : exponent for manufactured solution (requires nu > Y/2)
-    grid         : optional pre-built grid dict (from make_grid or make_grid_manual).
-                   When provided, overrides the default make_grid(params, N) call so
-                   callers can supply a custom spatial domain without modifying params.
+    params          : CGMYParams
+    N               : number of spatial intervals
+    p               : B-spline order (use 3 throughout)
+    N_tau           : number of time steps
+    bandwidth       : truncation half-bandwidth for mode='banded'; also used as the
+                      banded-preconditioner bandwidth for mode='toeplitz_precond'
+    mode            : 'banded'           -- sparse LU direct solve (Version 1)
+                      'toeplitz'         -- matrix-free GMRES with full Toeplitz matvec
+                      'toeplitz_precond' -- same but with banded LU preconditioner
+    manufactured    : if True, add manufactured-solution source term
+    nu              : exponent for manufactured solution (requires nu > Y/2)
+    grid            : optional pre-built grid dict (from make_grid or make_grid_manual).
+                      When provided, overrides the default make_grid(params, N) call so
+                      callers can supply a custom spatial domain without modifying params.
+    record_history  : if True, also record and return the full coefficient trajectory,
+                      the per-step averaged forcing vector, and per-step solver metadata.
+                      Purely additive/opt-in: has no effect on c_final, V_final, or any
+                      other existing computation when False (the default).
 
     Returns
     -------
     dict with keys:
-      c_final      -- final coefficient vector
-      x_nodes      -- spatial nodes
-      V_final      -- option values at x_nodes
-      error_L2     -- L2 error vs manufactured solution (None for option pricing)
-      cpu_time     -- wall-clock time (s)
-      gmres_iters  -- average GMRES iterations per time step (None for mode='banded')
+      c_final          -- final coefficient vector
+      x_nodes          -- spatial nodes
+      V_final          -- option values at x_nodes
+      error_L2         -- L2 error vs manufactured solution (None for option pricing)
+      cpu_time         -- wall-clock time (s)
+      gmres_iters      -- average GMRES iterations per time step (None for mode='banded')
+      dt               -- time step size, T / N_tau
+      bc_dofs          -- (bc_left, bc_right) Dirichlet degree-of-freedom index lists
+      c_init           -- initial (tau=0) coefficient vector, after boundary values applied
+      coeffs_history   -- (N_tau+1, n_dof) array of coefficients at every time level,
+                          coeffs_history[0] == c_init; only set if record_history=True,
+                          else None
+      forcing_history  -- (N_tau, n_dof) array; forcing_history[n] is the CN-averaged
+                          forcing (f(tau_n) + f(tau_{n+1})) / 2 applied at step n;
+                          only set if record_history=True, else None
+      step_metadata    -- list of N_tau dicts {'scheme', 'iterations', 'tol'}, one per
+                          time step; only set if record_history=True, else None
     """
     t_start = time.time()
 
@@ -119,6 +135,8 @@ def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=Fals
                 F_lil[i, :] = 0.0
                 F_lil[i, i] = 1.0
             F_mat = F_lil.tocsc()
+        else:
+            bc_left = bc_right = bc_dofs = []
 
         lu = spla.splu(F_mat)
 
@@ -133,6 +151,11 @@ def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=Fals
                 c[i] = c_L0
             for i in bc_right:
                 c[i] = 0.0
+
+        c_init = c.copy()
+        coeffs_history = [c.copy()] if record_history else None
+        forcing_history = [] if record_history else None
+        step_metadata = [] if record_history else None
 
         tau = 0.0
         for n in range(N_tau):
@@ -152,6 +175,11 @@ def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=Fals
                     rhs[i] = 0.0
             c = lu.solve(rhs)
             tau = tau_new
+
+            if record_history:
+                coeffs_history.append(c.copy())
+                forcing_history.append(0.5 * (f_old + f_new))
+                step_metadata.append({'scheme': 'CN', 'iterations': 1, 'tol': None})
 
         gmres_iters = None
 
@@ -229,6 +257,11 @@ def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=Fals
             for i in bc_right:
                 c[i] = 0.0
 
+        c_init = c.copy()
+        coeffs_history = [c.copy()] if record_history else None
+        forcing_history = [] if record_history else None
+        step_metadata = [] if record_history else None
+
         total_iters = 0
         tau = 0.0
         for n_step in range(N_tau):
@@ -262,6 +295,15 @@ def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=Fals
             total_iters += step_iters[0]
             tau = tau_new
 
+            if record_history:
+                coeffs_history.append(c.copy())
+                forcing_history.append(0.5 * (f_old + f_new))
+                step_metadata.append({
+                    'scheme': 'CN',
+                    'iterations': step_iters[0],
+                    'tol': 1e-10,
+                })
+
         gmres_iters = total_iters / N_tau
 
     # ── Common output ────────────────────────────────────────────────────────────
@@ -273,10 +315,16 @@ def solve_cn(params, N, p, N_tau, bandwidth=64, mode='banded', manufactured=Fals
         error_L2 = np.sqrt(h * np.sum((V_final - V_exact) ** 2))
 
     return {
-        'c_final':     c,
-        'x_nodes':     x_nodes,
-        'V_final':     V_final,
-        'error_L2':    error_L2,
-        'cpu_time':    time.time() - t_start,
-        'gmres_iters': gmres_iters,
+        'c_final':         c,
+        'x_nodes':         x_nodes,
+        'V_final':         V_final,
+        'error_L2':        error_L2,
+        'cpu_time':        time.time() - t_start,
+        'gmres_iters':     gmres_iters,
+        'dt':              dt,
+        'bc_dofs':         (bc_left, bc_right),
+        'c_init':          c_init,
+        'coeffs_history':  np.array(coeffs_history) if record_history else None,
+        'forcing_history': np.array(forcing_history) if record_history else None,
+        'step_metadata':   step_metadata,
     }

@@ -40,6 +40,8 @@ class ToeplitzOperator:
     def __init__(self, first_col, first_row):
         N = len(first_col)
         self.N = N
+        self.first_col = np.asarray(first_col, dtype=float)
+        self.first_row = np.asarray(first_row, dtype=float)
         z = np.empty(2 * N, dtype=complex)
         z[0] = first_col[0]
         z[1:N] = first_col[1:]
